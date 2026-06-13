@@ -74,12 +74,21 @@ class MockCalClient:
     async def list_event_types(self) -> list[EventType]:
         return list(self._event_types)
 
-    async def get_slots(self, event_type_id: int, start: str, end: str, time_zone: str) -> dict[str, list[dict[str, str]]]:
+    async def get_slots(
+        self,
+        event_type_id: int,
+        start: str,
+        end: str,
+        time_zone: str,
+        *,
+        booking_uid_to_reschedule: str | None = None,
+    ) -> dict[str, list[dict[str, str]]]:
         tz = ZoneInfo(time_zone)
-        sd = datetime.fromisoformat(start).astimezone(tz).date()
-        ed = datetime.fromisoformat(end).astimezone(tz).date()  # exclusive
+        sd = datetime.fromisoformat(start.replace("Z", "+00:00")).astimezone(tz).date()
+        ed = datetime.fromisoformat(end.replace("Z", "+00:00")).astimezone(tz).date()  # exclusive
         now = self._clock().astimezone(tz)
-        taken = self._busy_local(tz)
+        # When rescheduling, the booking's own slot shouldn't count as busy.
+        taken = self._busy_local(tz, exclude_uid=booking_uid_to_reschedule)
 
         out: dict[str, list[dict[str, str]]] = {}
         day = sd
@@ -95,9 +104,24 @@ class MockCalClient:
             day += timedelta(days=1)
         return out
 
-    async def list_bookings(self, status: list[str] | None = None, take: int = 50, sort_start: str = "asc") -> list[dict[str, Any]]:
+    async def list_bookings(
+        self,
+        *,
+        status: list[str] | None = None,
+        after_start: str | None = None,
+        before_end: str | None = None,
+        attendee_name: str | None = None,
+        attendee_email: str | None = None,
+        event_type_id: int | None = None,
+        sort_start: str = "asc",
+        limit: int = 50,
+        cursor: str | None = None,
+        max_pages: int = 20,
+    ) -> list[dict[str, Any]]:
         now = self._clock()
         wanted = status[0] if status else "all"
+        after = datetime.fromisoformat(after_start.replace("Z", "+00:00")) if after_start else None
+        before = datetime.fromisoformat(before_end.replace("Z", "+00:00")) if before_end else None
         result = []
         for b in self._bookings:
             start = datetime.fromisoformat(b["start"].replace("Z", "+00:00"))
@@ -107,9 +131,17 @@ class MockCalClient:
                 continue
             if wanted == "cancelled" and b["status"] != "cancelled":
                 continue
+            if after and start < after:
+                continue
+            if before and start > before:
+                continue
+            if attendee_name and not any(attendee_name.lower() in (a.get("name") or "").lower() for a in b["attendees"]):
+                continue
+            if attendee_email and not any(attendee_email.lower() == (a.get("email") or "").lower() for a in b["attendees"]):
+                continue
             result.append(dict(b))
         result.sort(key=lambda x: x["start"], reverse=(sort_start == "desc"))
-        return result[:take]
+        return result[:limit]
 
     async def create_booking(
         self,
@@ -149,10 +181,10 @@ class MockCalClient:
                 return b
         raise CalComError(f"Booking with uid={uid} not found")
 
-    def _busy_local(self, tz: ZoneInfo) -> set[tuple[Any, int, int]]:
+    def _busy_local(self, tz: ZoneInfo, exclude_uid: str | None = None) -> set[tuple[Any, int, int]]:
         busy = set()
         for b in self._bookings:
-            if b["status"] != "accepted":
+            if b["status"] != "accepted" or b["uid"] == exclude_uid:
                 continue
             local = datetime.fromisoformat(b["start"].replace("Z", "+00:00")).astimezone(tz)
             busy.add((local.date(), local.hour, local.minute))

@@ -5,6 +5,9 @@ import asyncio
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import httpx
+
+from app.calcom import CalComClient
 from app.config import Settings
 from app.providers import (
     AnthropicProvider,
@@ -64,6 +67,31 @@ def test_unknown_provider_falls_back_to_none():
     p = build_provider(_settings(llm_provider="banana"))
     assert isinstance(p, NoneProvider)
     assert "Unknown" in (p.reason or "")
+
+
+# ── review mode forces the mock calendar (never live writes) ─────────────────
+def test_review_mode_forces_mock_calendar_even_with_live_key():
+    s = _settings(llm_provider="none", calcom_api_key="cal_live_realkey")
+    assert s.use_mock_calcom() is True
+    assert s.calendar_mode() == "mock"
+
+
+def test_live_calendar_used_when_provider_set_and_key_present():
+    s = _settings(llm_provider="anthropic", anthropic_api_key="sk-ant-x", calcom_api_key="cal_live_realkey")
+    assert s.use_mock_calcom() is False
+    assert s.calendar_mode() == "live"
+
+
+def test_assistant_uses_mock_when_provider_downgrades_at_startup(monkeypatch):
+    """A missing key downgrades the provider to review mode at startup — the calendar
+    must then be the mock, even though a live CALCOM_API_KEY is configured."""
+    import app.agent as agent
+
+    s = _settings(llm_provider="anthropic", anthropic_api_key="", calcom_api_key="cal_live_realkey")
+    monkeypatch.setattr(agent, "settings", s)
+    a = agent.Assistant()
+    assert isinstance(a.provider, NoneProvider)  # downgraded — no Anthropic key
+    assert a.calendar == "mock"                   # ...so it never points at the live calendar
 
 
 # ── no-key / missing-config fallback ─────────────────────────────────────────
@@ -139,6 +167,57 @@ class FakeCal:
         return []
 
 
+# ── Anthropic runtime errors map to review-mode fallback (parity with OpenAI) ─
+def test_anthropic_runtime_errors_map_to_provider_unavailable():
+    import anthropic
+    import pytest
+
+    req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    resp404 = httpx.Response(404, request=req)
+    failures = [
+        anthropic.APIConnectionError(request=req),              # network
+        anthropic.NotFoundError("no such model", response=resp404, body=None),  # 404 model
+    ]
+
+    class _RaisingCM:
+        def __init__(self, exc):
+            self._exc = exc
+
+        async def __aenter__(self):
+            raise self._exc
+
+        async def __aexit__(self, *a):
+            return False
+
+    for exc in failures:
+        client = SimpleNamespace(messages=SimpleNamespace(stream=lambda _e=exc, **k: _RaisingCM(_e)))
+        provider = AnthropicProvider(api_key="k", model="m", client=client)
+        with pytest.raises(ProviderUnavailable):
+            _run(_drain(provider.run_turn([], "hi", ctx=_ctx(), cal=FakeCal())))
+
+
+def test_anthropic_transient_status_error_is_not_a_fallback():
+    import anthropic
+    import pytest
+
+    req = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    resp429 = httpx.Response(429, request=req)
+    exc = anthropic.RateLimitError("slow down", response=resp429, body=None)  # APIStatusError 429
+
+    class _RaisingCM:
+        async def __aenter__(self):
+            raise exc
+
+        async def __aexit__(self, *a):
+            return False
+
+    client = SimpleNamespace(messages=SimpleNamespace(stream=lambda **k: _RaisingCM()))
+    provider = AnthropicProvider(api_key="k", model="m", client=client)
+    # 429 is transient: it surfaces as a normal error, not a permanent review-mode fallback.
+    with pytest.raises(anthropic.RateLimitError):
+        _run(_drain(provider.run_turn([], "hi", ctx=_ctx(), cal=FakeCal())))
+
+
 def test_openai_loop_handles_tool_call_then_answer():
     # Turn 1: model asks for list_bookings.  Turn 2: model gives a final answer.
     fake = FakeOpenAIClient([
@@ -168,7 +247,7 @@ def test_openai_loop_handles_tool_call_then_answer():
 class RaisingProvider(LLMProvider):
     name = "raiser"
 
-    async def run_turn(self, history, user_text, *, ctx, cal):
+    async def run_turn(self, history, user_text, *, ctx, cal, confirmations=None):
         raise ProviderUnavailable("token expired")
         yield  # pragma: no cover
 
@@ -189,3 +268,79 @@ def test_conversation_falls_back_to_none_on_provider_failure():
     text = "".join(e["text"] for e in events if e["type"] == "text")
     assert "token expired" in text  # the reason is surfaced, not the key
     assert events[-1]["type"] == "done"
+
+
+class LiveishAssistant:
+    """An assistant whose calendar is a real (transport-mocked) CalComClient."""
+
+    def __init__(self, provider, cal):
+        self.provider = provider
+        self.cal = cal
+        self._ctx = None
+
+    async def ensure_loaded(self):
+        if self._ctx is None:
+            me = await self.cal.get_me()
+            ets = await self.cal.list_event_types()
+            self._ctx = SessionContext(
+                time_zone=me["timeZone"], user_name=me["name"], user_email=me["email"], event_types=ets,
+            )
+        return self._ctx
+
+
+def test_runtime_fallback_never_writes_to_live_calendar():
+    """When a provider fails mid-session and we fall back to review mode, the rule-based
+    interpreter must run against a mock — never POST to the user's live calendar."""
+    seen = {"writes": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":  # any create/cancel/reschedule against live
+            seen["writes"] += 1
+        path = request.url.path
+        if path.endswith("/me"):
+            return httpx.Response(200, json={"status": "success", "data": {
+                "name": "Live User", "email": "live@example.com", "timeZone": "America/New_York"}})
+        if path.endswith("/event-types"):
+            return httpx.Response(200, json={"status": "success", "data": []})
+        return httpx.Response(200, json={"status": "success", "data": []})
+
+    cal = CalComClient("KEY", transport=httpx.MockTransport(handler))
+    convo = Conversation(LiveishAssistant(RaisingProvider(), cal))
+    events = _run(_drain(convo.send("cancel my 3pm meeting")))
+    _run(cal.aclose())
+
+    assert seen["writes"] == 0  # the live calendar was never mutated
+    assert isinstance(convo.provider, NoneProvider)
+    # the fallback still did the work — on the mock calendar
+    assert any(e["type"] == "tool_call" and e["name"] == "cancel_booking" for e in events)
+    cancelled = next((e for e in events if e["type"] == "tool_result" and e["name"] == "cancel_booking"), None)
+    assert cancelled and cancelled["result"].get("cancelled") is True
+
+
+def _live_handler(request: httpx.Request) -> httpx.Response:
+    path = request.url.path
+    if path.endswith("/me"):
+        return httpx.Response(200, json={"status": "success", "data": {
+            "name": "Live User", "email": "live@example.com", "timeZone": "America/New_York"}})
+    if path.endswith("/event-types"):
+        return httpx.Response(200, json={"status": "success", "data": []})
+    return httpx.Response(200, json={"status": "success", "data": []})
+
+
+def test_reset_clears_fallback_mock_state():
+    """After a runtime fallback mutates the fallback mock, reset() must drop it so a new
+    session starts from a fresh, fully-seeded mock — not the previously-cancelled one."""
+    cal = CalComClient("KEY", transport=httpx.MockTransport(_live_handler))
+    convo = Conversation(LiveishAssistant(RaisingProvider(), cal))
+
+    def cancelled_ok(events):
+        r = next((e for e in events if e["type"] == "tool_result" and e["name"] == "cancel_booking"), None)
+        return bool(r and r["result"].get("cancelled") is True)
+
+    first = _run(_drain(convo.send("cancel my 3pm meeting")))
+    assert cancelled_ok(first)  # the seeded 3pm was cancelled in the fallback mock
+
+    convo.reset()
+    second = _run(_drain(convo.send("cancel my 3pm meeting")))
+    assert cancelled_ok(second)  # the 3pm exists again → reset built a fresh mock
+    _run(cal.aclose())

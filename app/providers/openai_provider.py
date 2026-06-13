@@ -16,7 +16,7 @@ from openai import AsyncOpenAI
 
 from ..calcom import CalComClient
 from ..prompt import build_system_prompt
-from ..tools import SessionContext, dispatch, openai_tools
+from ..tools import ConfirmationStore, SessionContext, dispatch, openai_tools
 from .base import MAX_TOOL_ITERATIONS, LLMProvider, ProviderUnavailable
 
 
@@ -28,7 +28,8 @@ class OpenAICompatibleProvider(LLMProvider):
         self._model = model
 
     async def run_turn(
-        self, history: list[Any], user_text: str, *, ctx: SessionContext, cal: CalComClient
+        self, history: list[Any], user_text: str, *, ctx: SessionContext, cal: CalComClient,
+        confirmations: ConfirmationStore | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         history.append({"role": "user", "content": user_text})
 
@@ -93,7 +94,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 except json.JSONDecodeError:
                     args = {}
                 yield {"type": "tool_call", "name": name, "input": args}
-                result = await dispatch(name, args, client=cal, ctx=ctx)
+                result = await dispatch(name, args, client=cal, ctx=ctx, confirmations=confirmations)
                 yield {"type": "tool_result", "name": name, "result": result}
                 history.append(
                     {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)}

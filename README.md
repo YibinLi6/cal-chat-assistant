@@ -50,9 +50,9 @@ ever offers times the API actually returned — it never invents availability.
                      └──────────────────────────────────────┘
 ```
 
-A turn runs a streaming **agentic loop**: Claude streams a reply; if it asks for a
+A turn runs a streaming **agentic loop**: the model streams a reply; if it asks for a
 tool, the tool runs against cal.com, the result is fed back, and the loop continues
-until Claude has a final answer. Both front-ends consume the same stream of events
+until the model has a final answer. Both front-ends consume the same stream of events
 (`text`, `tool_call`, `tool_result`, …), so the web UI and CLI behave identically.
 
 ### Why this design
@@ -75,11 +75,16 @@ until Claude has a final answer. Both front-ends consume the same stream of even
 - **The owner is always the host; the attendee is the other person.** When the
   founder books "an intro with a candidate", the assistant knows it needs the
   _candidate's_ name and email — that distinction is baked into the system prompt.
-- **Confirm before mutating.** The prompt instructs the assistant to confirm the
-  key facts (who/what/when) before any create/cancel/reschedule, and to lead with
-  the outcome afterwards (the time + meeting link). The web UI also shows live
-  "Checking availability… ✓" / "Booking the event… ✓" chips so the user can see
-  exactly what's happening.
+- **Confirm before mutating — a real server-side handshake.** Every calendar mutation
+  (`create_booking`, `cancel_booking`, `reschedule_booking`) is gated in `dispatch` by a
+  two-step **token** handshake, not a flag the model can fabricate: the first call makes
+  no change and returns `needs_confirmation` + a server-issued token bound to that exact
+  action (every field that changes the booking or the invite — name, email, notes, guests,
+  reason — is part of the key). The model must relay the change and only call again with
+  that token once the user agrees. A token can't be used in the turn it was issued (so it
+  can't be auto-supplied inside one agent loop) but does survive an intervening
+  clarification turn. The web UI also shows live "Checking availability… ✓" / "Booking the
+  event… ✓" chips so the user can see what's happening.
 - **Streaming everywhere** for a responsive feel; adaptive thinking is on so the
   model reasons carefully about date math and which event type to use.
 
@@ -227,12 +232,18 @@ cal ›
 ```
 
 The tests cover the cal.com client (request shaping, the per-endpoint API-version
-headers, error parsing), the tool layer (slot grouping, timezone localisation,
-booking summaries, error handling), the **provider layer** (selection, no-key
-fallback, the OpenAI tool-call loop via a mocked client, runtime fallback to review
-mode), and **review mode end-to-end** — all four workflows (list / book / cancel /
-reschedule) driven against the mock calendar with a fixed clock. Everything uses
-mocked HTTP / fake clients, so no network or API keys are required.
+headers, UTC-`Z` time normalisation, `bookingUidToReschedule`, booking-list filters,
+**cursor** pagination with a page cap and `uid` de-duplication, error parsing), the
+tool layer (slot grouping, timezone localisation, booking summaries, the **two-step
+server-side confirmation token** for create/cancel/reschedule incl. its can't-self-confirm
+and action-binding guarantees, the exposed list filters, error handling), the **provider
+layer** (selection, no-key fallback, the OpenAI tool-call loop via a mocked client,
+Anthropic + OpenAI runtime errors mapping to review-mode fallback while transient 429s
+surface as errors, runtime fallback **without writing to the live calendar**, and review
+mode forcing the mock at startup), and **review mode end-to-end** — all four workflows against
+the mock with a fixed clock, plus the guard that refuses to invent an email for a live
+calendar. Everything uses mocked HTTP / fake clients, so no network or API keys are
+required.
 
 ---
 
@@ -270,10 +281,23 @@ API and centralised in `app/calcom.py`.
 | Profile          | `GET /me`                         | 2024-06-14        |
 | Event types      | `GET /event-types`                | 2024-06-14        |
 | Available slots  | `GET /slots`                      | 2024-09-04        |
-| List bookings    | `GET /bookings`                   | 2024-08-13        |
-| Create booking   | `POST /bookings`                  | 2024-08-13        |
-| Cancel booking   | `POST /bookings/{uid}/cancel`     | 2024-08-13        |
-| Reschedule       | `POST /bookings/{uid}/reschedule` | 2024-08-13        |
+| List bookings    | `GET /bookings`                   | 2026-05-01        |
+| Create booking   | `POST /bookings`                  | 2026-02-25        |
+| Cancel booking   | `POST /bookings/{uid}/cancel`     | 2026-02-25        |
+| Reschedule       | `POST /bookings/{uid}/reschedule` | 2026-02-25        |
+
+Request timestamps (slot `start`/`end`, booking `start`) are normalised to **UTC,
+ending in `Z`** at the client boundary; friendly local labels are kept only for the
+UI/model. `GET /bookings` exposes the cal.com filters (`afterStart`, `beforeEnd`,
+`attendeeName`, `attendeeEmail`, `eventTypeId`, …) — both at the client and on the
+`list_bookings` tool, so the model can narrow server-side instead of pulling everything.
+A bare `YYYY-MM-DD` bound is resolved in the **owner's** timezone (`after_start` → that
+local midnight; `before_end` → the next local midnight, exclusive) before being sent as
+UTC, so "tomorrow" covers the whole local day and doesn't slip onto the wrong one.
+Pagination follows the documented **cursor** protocol (`limit` + response
+`pagination.hasMore` / `pagination.nextCursor`, passing `nextCursor` back as `cursor`),
+de-dupes rows by `uid` (cursoring on a non-unique sort key can repeat a row at the page
+boundary), and is capped at `MAX_BOOKING_PAGES`.
 
 ---
 
@@ -283,15 +307,21 @@ API and centralised in `app/calcom.py`.
   demo; a real deployment would persist it (e.g. Redis) and add auth.
 - **Single account.** Profile + event types are loaded once and shared. The cal.com
   key scopes everything to one user, which matches the "your user" framing.
-- **Confirmation is prompt-driven** in the LLM providers, not a hard gate — the model
-  is instructed to confirm before mutating. For a higher-stakes deployment I'd add an
-  explicit approval step in the loop for create/cancel/reschedule (the tool dispatch
-  is already structured to make that a small change).
-- **Review mode is rule-based, by design.** It handles the four workflows and close
-  variants — not free-form chat. It exists so the project is fully runnable and
-  reviewable with no paid credentials; for real natural-language flexibility, plug in
-  an LLM provider. It auto-picks sensible slots and states its assumptions ("assuming
-  tomorrow; used sarah@example.com") so nothing is hidden.
+- **Confirmation is a hard, server-side gate** for all three mutations
+  (create/cancel/reschedule): `dispatch` issues a one-time token — bound to the full
+  mutation payload — on the first call and only mutates when that exact token returns on a
+  *later* turn. The model can't fabricate approval or self-confirm within one turn; the
+  prompt reinforces it, but the gate doesn't depend on the prompt. Pending tokens persist
+  until consumed or the conversation is reset, so a clarifying question between the ask and
+  the "yes" doesn't force a re-confirm.
+- **Review mode never makes live writes — guaranteed by construction.** Whenever the
+  effective provider is review mode — chosen via `LLM_PROVIDER=none`, downgraded at
+  startup (missing key), or fallen back to at runtime (a key fails mid-session) — the
+  calendar is the in-memory mock, never the live account, even if a real `CALCOM_API_KEY`
+  is set. (Runtime fallback swaps in a fresh mock + context for the rest of the session.)
+  The rule-based interpreter also never synthesises a placeholder `example.com` email for
+  a live calendar. It handles the four workflows and close variants — not free-form chat;
+  for real natural-language flexibility, plug in an LLM provider.
 - **Secrets** are read only from the environment / `.env` (git-ignored) and are never
   logged, echoed in errors, or shown in the UI; example configs use placeholders.
 - **What I'd add next:** richer slot rendering in the web UI (clickable time chips),

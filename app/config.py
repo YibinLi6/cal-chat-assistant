@@ -29,7 +29,14 @@ class Settings(BaseSettings):
     port: int = 8000
 
     def use_mock_calcom(self) -> bool:
-        """No (or 'mock') cal.com key → use the in-memory mock calendar (review mode)."""
+        """Decide whether to use the in-memory mock calendar (review mode).
+
+        The mock is used when there's no (or a "mock") cal.com key, OR whenever the no-LLM
+        review mode is selected — review mode must never make live calendar writes, even if
+        a real CALCOM_API_KEY happens to be set.
+        """
+        if (self.llm_provider or "").strip().lower() == "none":
+            return True
         return (not self.calcom_api_key) or self.calcom_api_key.strip().lower() == "mock"
 
     def calendar_mode(self) -> str:

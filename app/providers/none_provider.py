@@ -13,7 +13,7 @@ from typing import Any, AsyncIterator, Callable
 
 from .. import review
 from ..calcom import CalComClient
-from ..tools import SessionContext
+from ..tools import ConfirmationStore, SessionContext
 from .base import LLMProvider
 
 
@@ -30,8 +30,11 @@ class NoneProvider(LLMProvider):
         self._noted = False
 
     async def run_turn(
-        self, history: list[Any], user_text: str, *, ctx: SessionContext, cal: CalComClient
+        self, history: list[Any], user_text: str, *, ctx: SessionContext, cal: CalComClient,
+        confirmations: ConfirmationStore | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
+        # Review mode is deterministic and runs only against the mock calendar, so it
+        # doesn't use the confirmation handshake (accepted for signature parity).
         from zoneinfo import ZoneInfo
 
         if self.reason and not self._noted:

@@ -175,8 +175,15 @@ async def _do_book(intent: Intent, ctx, cal, now) -> AsyncIterator[dict[str, Any
         yield {"type": "text", "text": f"There are no open {intent.part_of_day or ''} slots on {_day_phrase(target_date, now)}.".replace("  ", " ")}
         return
 
-    email = intent.email or _synth_email(intent.name)
-    if not intent.email:
+    # Never invent a placeholder attendee email for a real calendar write — only the
+    # in-memory mock gets a synthesised address.
+    if intent.email:
+        email = intent.email
+    elif isinstance(cal, CalComClient):
+        yield {"type": "text", "text": f"I can find a slot, but I need {intent.name}'s email address to book it on your live calendar. What is it?"}
+        return
+    else:
+        email = _synth_email(intent.name)
         notes.append(f"used {email}")
     book_args = {
         "event_type_id": et.id,
@@ -204,6 +211,8 @@ async def _do_cancel(intent: Intent, ctx, cal, now) -> AsyncIterator[dict[str, A
         yield {"type": "text", "text": _no_match_text(bookings, intent, "cancel")}
         return
 
+    # Review mode is deterministic and mock-only, so it dispatches without the
+    # confirmation handshake (that gate guards the LLM path against a live calendar).
     args = {"booking_uid": target["uid"], "reason": "cancelled via assistant"}
     yield {"type": "tool_call", "name": "cancel_booking", "input": args}
     result = await dispatch("cancel_booking", args, client=cal, ctx=ctx)
@@ -233,7 +242,12 @@ async def _do_reschedule(intent: Intent, ctx, cal, now) -> AsyncIterator[dict[st
     if new_time is None and (intent.later or new_date == cur.date()):
         after = cur
 
-    slots_args = {"event_type_id": et.id, "date_from": new_date.isoformat(), "date_to": new_date.isoformat()}
+    slots_args = {
+        "event_type_id": et.id,
+        "date_from": new_date.isoformat(),
+        "date_to": new_date.isoformat(),
+        "booking_uid_to_reschedule": target["uid"],
+    }
     yield {"type": "tool_call", "name": "find_available_slots", "input": slots_args}
     slots = await dispatch("find_available_slots", slots_args, client=cal, ctx=ctx)
     yield {"type": "tool_result", "name": "find_available_slots", "result": slots}

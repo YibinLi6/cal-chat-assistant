@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from typing import Any, AsyncIterator
 
 from ..calcom import CalComClient
-from ..tools import SessionContext
+from ..tools import ConfirmationStore, SessionContext
 
 MAX_TOOL_ITERATIONS = 8
 
@@ -45,7 +45,12 @@ class LLMProvider(ABC):
         *,
         ctx: SessionContext,
         cal: CalComClient,
+        confirmations: ConfirmationStore | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """Run one user turn, appending to ``history`` and yielding events."""
+        """Run one user turn, appending to ``history`` and yielding events.
+
+        ``confirmations`` (when provided) gates calendar mutations behind a two-step
+        server-side token handshake; it is forwarded to ``dispatch``.
+        """
         raise NotImplementedError
         yield  # pragma: no cover  (makes this an async generator for type-checkers)

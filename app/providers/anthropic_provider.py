@@ -10,7 +10,7 @@ from anthropic import AsyncAnthropic
 
 from ..calcom import CalComClient
 from ..prompt import build_system_prompt
-from ..tools import TOOLS, SessionContext, dispatch
+from ..tools import TOOLS, ConfirmationStore, SessionContext, dispatch
 from .base import MAX_TOOL_ITERATIONS, LLMProvider, ProviderUnavailable
 
 
@@ -22,7 +22,8 @@ class AnthropicProvider(LLMProvider):
         self._model = model
 
     async def run_turn(
-        self, history: list[Any], user_text: str, *, ctx: SessionContext, cal: CalComClient
+        self, history: list[Any], user_text: str, *, ctx: SessionContext, cal: CalComClient,
+        confirmations: ConfirmationStore | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         history.append({"role": "user", "content": user_text})
 
@@ -44,7 +45,15 @@ class AnthropicProvider(LLMProvider):
                             yield {"type": "text", "text": event.delta.text}
                     final = await stream.get_final_message()
             except (anthropic.AuthenticationError, anthropic.PermissionDeniedError) as exc:
-                raise ProviderUnavailable(f"Anthropic auth failed: {exc}") from exc
+                raise ProviderUnavailable(f"Anthropic auth failed: {_msg(exc)}") from exc
+            except (anthropic.APIConnectionError, anthropic.NotFoundError) as exc:
+                raise ProviderUnavailable(f"Anthropic endpoint unavailable: {_msg(exc)}") from exc
+            except anthropic.APIStatusError as exc:
+                # bad key/model/permission → fall back to review mode; transient (429/5xx)
+                # surfaces as a normal error so the LLM isn't lost for the whole session.
+                if exc.status_code in (401, 403, 404):
+                    raise ProviderUnavailable(f"Anthropic endpoint error: {_msg(exc)}") from exc
+                raise
 
             history.append({"role": "assistant", "content": final.content})
             tool_uses = [b for b in final.content if b.type == "tool_use"]
@@ -55,7 +64,7 @@ class AnthropicProvider(LLMProvider):
             results = []
             for tu in tool_uses:
                 yield {"type": "tool_call", "name": tu.name, "input": tu.input}
-                result = await dispatch(tu.name, tu.input, client=cal, ctx=ctx)
+                result = await dispatch(tu.name, tu.input, client=cal, ctx=ctx, confirmations=confirmations)
                 yield {"type": "tool_result", "name": tu.name, "result": result}
                 results.append({"type": "tool_result", "tool_use_id": tu.id, "content": _json(result)})
             history.append({"role": "user", "content": results})
@@ -68,3 +77,8 @@ def _json(obj: Any) -> str:
     import json
 
     return json.dumps(obj, ensure_ascii=False)
+
+
+def _msg(exc: Exception) -> str:
+    """First line of an exception message — keeps fallback reasons short and key-free."""
+    return str(exc).splitlines()[0] if str(exc) else type(exc).__name__

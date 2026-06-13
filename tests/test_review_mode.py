@@ -6,9 +6,13 @@ import asyncio
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+import httpx
+
+from app.calcom import CalComClient
 from app.mockcal import MockCalClient
 from app.providers.none_provider import NoneProvider
 from app.tools import SessionContext
+from app.calcom import EventType
 
 # Fixed clock so "today"/"tomorrow"/"3pm" resolve deterministically:
 # Monday 2026-06-15, 09:00 America/New_York (3pm is still in the future).
@@ -107,6 +111,42 @@ def test_review_reschedule_event():
     times = [(h, m) for h, m, _ in _accepted_local(cal)]
     assert (15, 0) not in times          # no longer at 3:00
     assert (15, 30) in times             # moved to the next slot, 3:30
+
+
+# ── safety: review mode never invents an email for a LIVE calendar write ─────
+def test_review_book_live_requires_email_no_synth():
+    """Against a live cal.com client, a book request with no email must ask for it
+    rather than synthesising an example.com address — and must not create anything."""
+    created = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/slots"):
+            return httpx.Response(200, json={"status": "success", "data": {
+                "2026-06-16": [{"start": "2026-06-16T13:00:00-04:00"}],
+            }})
+        if path.endswith("/bookings") and request.method == "POST":
+            created["n"] += 1
+            return httpx.Response(200, json={"status": "success", "data": {"uid": "x"}})
+        return httpx.Response(200, json={"status": "success", "data": []})
+
+    async def go():
+        cal = CalComClient("KEY", transport=httpx.MockTransport(handler))
+        ctx = SessionContext(
+            time_zone="America/New_York", user_name="DereK", user_email="d@e.com",
+            event_types=[EventType(id=1, title="30 min meeting", slug="30min", length_minutes=30, hidden=False)],
+        )
+        prov = NoneProvider(clock=_clock)
+        events = [ev async for ev in prov.run_turn([], "book a 30-min intro with Sarah tomorrow afternoon", ctx=ctx, cal=cal)]
+        await cal.aclose()
+        return events
+
+    events = _run(go())
+    assert created["n"] == 0  # nothing booked
+    assert "create_booking" not in _tool_names(events)
+    text = "".join(e["text"] for e in events if e["type"] == "text").lower()
+    assert "email" in text
+    assert "example.com" not in text
 
 
 # ── all four run without raising ─────────────────────────────────────────────
