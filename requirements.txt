@@ -1,0 +1,9 @@
+# Conversational scheduling assistant — runtime dependencies
+anthropic>=0.69          # Claude SDK (tool use + adaptive thinking + streaming)
+openai>=1.40             # OpenAI-compatible provider (Agnes AI, OpenRouter, local, …)
+fastapi>=0.115           # web API
+uvicorn>=0.30            # ASGI server
+httpx>=0.27              # async HTTP client for the cal.com REST API
+pydantic>=2.7            # settings + data models
+pydantic-settings>=2.3   # env-driven configuration
+python-dotenv>=1.0       # load .env in development
